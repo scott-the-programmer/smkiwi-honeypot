@@ -1,6 +1,6 @@
 # smkiwi honeypot requirements
 
-Status is draft. The initial release collects observational data about HTTP requests served by smkiwi. It uses the existing site as the event source and preserves the site's request handling when collection or telemetry fails.
+Status is draft. The initial release collects observational data about HTTP requests served by smkiwi. It uses the existing site as the event source and preserves the site's request handling when collection or telemetry fails. Archive committed events and stored metrics indefinitely on the larger desktop or server.
 
 ## Architecture
 
@@ -9,15 +9,19 @@ flowchart LR
     Caller["HTTP caller"] --> Edge["smkiwi nginx"]
     Edge -->|"Structured request events"| Honeypot
     subgraph Pi["Raspberry Pi"]
-        Honeypot["Honeypot collector"] -->|"Aggregate OTLP/HTTP metrics"| Victoria["VictoriaMetrics"]
+        Honeypot["Honeypot collector"] -->|"Aggregate OTLP/HTTP metrics"| Prometheus["Prometheus"]
+        Cron["Hourly archive job"]
     end
     Honeypot -->|"Validated event rows"| Postgres["PostgreSQL"]
-    Operator["Operator"] -->|"Private access"| Victoria
+    Prometheus -->|"Metrics snapshots"| Cron
+    Postgres -->|"Committed event batches"| Cron
+    Cron -->|"Verified batches over SSH"| Archive["Desktop or server archive"]
+    Operator["Operator"] -->|"Private access"| Prometheus
 ```
 
 The published smkiwi deployment serves a static Rust/WASM site through nginx. Emit events at nginx after it handles a request. This covers requests from clients that never execute browser code. Prefer a bounded, rotated structured access-log spool if nginx and the collector can share storage. If they run on different hosts, confirm the topology and choose a private, authenticated transport before wiring the emitter. [smkiwi deployment](https://github.com/scott-the-programmer/smkiwi#deploy) · [nginx logging module](https://nginx.org/en/docs/http/ngx_http_log_module.html)
 
-The collector and metrics backend run on the Pi. PostgreSQL is the durable event store. Prefer an existing private instance if it has capacity and can supply a dedicated database and roles. Otherwise provision a Pi-local instance in phase two after checking headroom.
+The collector, metrics backend, and scheduled archive job run on the Pi. PostgreSQL stores newly collected events. Prefer an existing private instance if it has capacity and can supply a dedicated database and roles. Otherwise provision a Pi-local instance in phase two after checking headroom. The archive on the larger server holds the long-term copy.
 
 ## Request events
 
@@ -41,22 +45,29 @@ Resolve source identity from the accepted connection or verified, explicitly tru
 
 - Read events asynchronously. A collector, database, or exporter outage must leave site responses independent of collection. Bound buffers and retries. Count observed losses and rejected events once the collector is able to report them.
 - Commit a unique `(source, event_id)` row once even if a batch is retried. Advance the source checkpoint after database commit. If a commit succeeds before a checkpoint is saved, replay is safe. Invalid records are skipped with a count and reason code. [PostgreSQL INSERT](https://www.postgresql.org/docs/17/sql-insert.html)
-- Use schema migrations and a dedicated runtime role. Record ingestion time and index the fields needed for time-range queries and expiry. Keep event reads restricted to operators.
-- Start with 30 days of event retention and periodic expiry. Set a bounded size and age for any local spool, and document which records can be lost when it fills. Apply an explicit expiry policy to event backups if enabled.
+- Use schema migrations and a dedicated runtime role. Record ingestion time and index the fields needed for time-range queries and archive selection. Keep event reads restricted to operators.
+- Set a bounded size and age for any pre-ingest spool, and document which records can be lost when it fills. Keep replay safe when archived rows are pruned locally. Preserve source checkpoints and deduplicate restored rows by `(source, event_id)`.
 
 ## Metrics and cost
 
-- Use an OpenTelemetry SDK in the collector to export cumulative OTLP/HTTP metrics directly to Pi-local VictoriaMetrics. Keep PostgreSQL writes independent of export and bound the export queue.
+- Use an OpenTelemetry SDK in the collector to export cumulative OTLP/HTTP metrics directly to Pi-local Prometheus. Keep PostgreSQL writes independent of export and bound the export queue.
 - Record events committed, rejected and replayed, PostgreSQL write failures and write duration, and source backlog age when measurable. Use fixed outcome and error classes. Keep event identifiers, caller metadata, and raw request data out of metric attributes.
-- Provide an operator view of event rate, reject and replay rate, database write latency and errors, and ingestion lag. Use the built-in VictoriaMetrics UI and version the dashboard and validation queries with the deployment. [VictoriaMetrics UI](https://docs.victoriametrics.com/victoriametrics/vmui/)
-- Target zero recurring software or hosting fees on existing hardware. Start with 14 days of metrics retention and a configured minimum free disk threshold. Validate projected disk use, including logs and the later PostgreSQL workload. Keep the metrics listener and UI operator-accessible only. [Observability comparison](observability-research.md)
+- Provide saved queries for event rate, reject and replay rate, database write latency and errors, and ingestion lag. Use the built-in Prometheus UI for recent data. Keep the listener and UI private. [Prometheus UI](https://prometheus.io/docs/visualization/browser/)
+- Target zero recurring software or hosting fees on existing hardware. Measure local working disk, transfer backlog, and storage growth on the archive host. [Observability comparison](observability-research.md)
+
+## Scheduled archive and local cleanup
+
+- Run one non-overlapping archive job from Pi cron once an hour by default. Make the schedule configurable. Send committed PostgreSQL rows and finalized Prometheus data using consistent exports and snapshots. Copy finalized blocks from the supported snapshot interface so the archive preserves stored samples, labels and timestamps at their original resolution. Keep enough time between finalizing a window and shipping it to account for late samples. [PostgreSQL COPY](https://www.postgresql.org/docs/17/sql-copy.html) · [Prometheus snapshots](https://prometheus.io/docs/prometheus/latest/querying/api/#snapshot)
+- Transfer each batch over SSH with a stable ID, a manifest of its coverage, and checksums. Restrict the shipping account to the archive transfer and keep archive reads private. The destination verifies and durably publishes the batch before acknowledging it. Save progress only after acknowledgement. A partial transfer, unavailable destination, or restart must leave the batch eligible for retry. Reuse verified content on retries. Test that overlapping metrics snapshots can be restored without gaps or double-counting.
+- Maintain a small recent window on the Pi for troubleshooting. Size that window and the outage buffer after measuring disk headroom. Disable automatic age- and size-based pruning in the working stores. Reclaim eligible local data only after verifying its archive coverage, using supported database operations and explicit bounds. Check and reserve disk for exports and compaction.
+- Keep the destination archive without an expiration policy. Provide a documented restore procedure for historical queries and test a restore of each dataset. Track destination free space, Pi free space, backlog age, and last successful shipment. If the archive stays unavailable and the Pi reaches its critical disk reserve, pause affected ingestion and report the gap. Site responses must continue during the pause.
 
 ## Rollout and acceptance
 
 | Phase | Deliverable | Acceptance |
 | --- | --- | --- |
-| 1. Pi observability | One pinned ARM64 VictoriaMetrics Community service under supervision. Document installation, private UI access, upgrade and rollback, storage location, retention, and disk reserve. Include a repeatable synthetic OTLP smoke check. | Record live OS, architecture, available disk and memory, and existing services before installing. A synthetic counter and histogram arrive through OTLP and can be queried in vmui. Data survives a service restart. Retention and free-space settings are in force. Access works over the operator path, and the listener is unreachable from the public internet. Measure memory and disk use under the smoke workload. |
-| 2. Collector and PostgreSQL | Implement migrations, event validation and persistence, OTLP export, and the operator dashboard. Exercise the collector with fixtures containing synthetic caller metadata. | One valid event yields one row and increments the committed-event counter. Replay still yields one row. Invalid input is skipped. Database outages exercise bounded retry and recovery. Metrics outages leave writes operational. Expired rows are removed. |
+| 1. Pi observability and metrics archive | One pinned ARM64 Prometheus service under supervision, synthetic OTLP smoke check, and scheduled metrics export to the archive host. Document installation, private UI access, upgrade and rollback, disk reserve, and restore. | Check live Pi resources and existing services before installing. A synthetic counter and histogram arrive over OTLP and survive a restart. A scheduled batch reaches the archive and can be restored and queried. An interrupted transfer leaves unconfirmed data intact. Prove that verified data can be retired locally and that newer samples remain queryable. Measure Pi and destination disk use under the smoke workload. |
+| 2. Collector and PostgreSQL | Implement migrations, event validation and persistence, OTLP export, operator queries, and scheduled event archiving. Exercise the collector with synthetic caller metadata. | One valid event yields one row and increments the committed-event counter. Replay still yields one row. Invalid input is skipped. Database outages exercise bounded retry and recovery. Metrics outages leave writes operational. Restore an acknowledged event batch and prove local cleanup skips unacknowledged rows. |
 | 3. smkiwi integration | Wire the nginx emitter, verify the production proxy chain, and enable collection for staged traffic. Document rollout and rollback. | A page request and an error reach PostgreSQL. Health checks are excluded, and client-supplied forwarding headers do not set caller metadata. During a collector outage, the site still serves traffic. Spool rotation preserves unread events within its configured bounds. Metrics are queryable and contain no caller metadata. |
 
-Before phase three, confirm the hosting topology, the trusted ingress, and which optional caller fields are useful. The initial retention periods are working defaults to validate against measured load and available storage.
+Confirm the destination host, archive path, and initial disk reserve during phase one. Before phase three, confirm the hosting topology, the trusted ingress, and which optional caller fields are useful.
